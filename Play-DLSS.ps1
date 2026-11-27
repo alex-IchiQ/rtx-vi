@@ -17,7 +17,11 @@ param(
   [Alias('60fps')][switch]$Fps60,              # experimental title-side 60 FPS target
   [switch]$WarmShaders,                          # precompile previously used pipelines before play
   [ValidateRange(1,32)][int]$WarmJobs = 2,
-  [switch]$Log                                  # write a full log to target\release\last-run.log
+  [switch]$Log,                                 # write a full log to target\release\last-run.log
+  # MGTA: the name the runtime runs under (victory-vi.exe: NVIDIA's driver ships another game's profile for
+  # victory.exe) and the console the title is told it runs on.
+  [string]$RunnerName = 'victory.exe',
+  [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -58,7 +62,7 @@ function Initialize-Opti([string]$Exe, [string]$OptiDir, [string]$DlssDll) {
   $ini = Set-IniValue $ini 'FrameGen' 'FGInput' 'nofg'
   $ini = Set-IniValue $ini 'FrameGen' 'FGOutput' 'nofg'
   Set-Content -LiteralPath $iniPath -Value $ini -NoNewline
-  Copy-Item $Exe (Join-Path $to 'victory.exe') -Force
+  Copy-Item $Exe (Join-Path $to $RunnerName) -Force
   $to
 }
 
@@ -94,11 +98,20 @@ if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1'; $settings.VICTORY_BVH_QU
 if ($DataDir) { $settings.VICTORY_DATA_DIR = (Resolve-Path -LiteralPath $DataDir).Path }
 
 $exe = $runtime
+if ($RunnerName -ne 'victory.exe') {
+  # A copy of the build under that name, made again whenever the build differs from it.
+  $exe = Join-Path (Split-Path $runtime -Parent) $RunnerName
+  $built = Get-Item -LiteralPath $runtime
+  $old = Get-Item -LiteralPath $exe -ErrorAction SilentlyContinue
+  if (-not $old -or $old.LastWriteTimeUtc -ne $built.LastWriteTimeUtc -or $old.Length -ne $built.Length) {
+    Copy-Item -LiteralPath $runtime -Destination $exe -Force
+  }
+}
 if ($OptiScaler) {
   $optiDir = (Resolve-Path -LiteralPath $OptiScaler).Path
   if (-not (Test-Path (Join-Path $optiDir 'OptiScaler.dll'))) { throw "No OptiScaler.dll in $optiDir" }
   $opti = Initialize-Opti $runtime $optiDir (Resolve-Path -LiteralPath $Dlss).Path
-  $exe = Join-Path $opti 'victory.exe'
+  $exe = Join-Path $opti $RunnerName
   $settings.VICTORY_FSR_DLL = Join-Path $opti 'amd_fidelityfx_dx12.dll'
 }
 
@@ -119,8 +132,8 @@ $ErrorActionPreference = 'Continue'
 $fpsArgs = @()
 if ($Fps60) { $fpsArgs += '--60fps' }
 if ($Log) {
-  & $exe run $Game --console series-s --execute @fpsArgs *> (Join-Path $PSScriptRoot 'target\release\last-run.log')
+  & $exe run $Game --console $Console --execute @fpsArgs *> (Join-Path $PSScriptRoot 'target\release\last-run.log')
 } else {
-  & $exe run $Game --console series-s --execute @fpsArgs
+  & $exe run $Game --console $Console --execute @fpsArgs
 }
 exit $LASTEXITCODE
