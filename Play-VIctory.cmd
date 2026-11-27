@@ -29,6 +29,8 @@ set "runner=%~dp0victory-3d-rtx-pareto-residency.exe"
 if not exist "%runner%" set "runner=%~dp0target\release\victory.exe"
 rem The experimental flag needs the newly built runtime, not a stale prebuilt one.
 if defined fps_arg set "runner=%~dp0target\release\victory.exe"
+rem MGTA: the executable to run (a copy of the build under a name of its own, for an NVIDIA driver profile).
+if defined MGTA_RUNNER set "runner=%MGTA_RUNNER%"
 if not exist "%runner%" (
   echo Extract the Windows release or run cargo build --release --locked -p victory. 1>&2
   exit /b 2
@@ -57,5 +59,7 @@ if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
 if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=1"
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
-"%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute %fps_arg%
+rem MGTA: the console the title is told it runs on (series-s, as before, unless asked).
+if not defined MGTA_CONSOLE set "MGTA_CONSOLE=series-s"
+"%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console %MGTA_CONSOLE% --execute %fps_arg%
 exit /b %errorlevel%

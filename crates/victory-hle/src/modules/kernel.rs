@@ -445,6 +445,58 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// The locale the title is told it runs in: `VICTORY_LOCALE=<name>` (`ru-RU`,
+/// `de-DE`, ...; one the host knows), else the host user's own. The title
+/// picks its language by it, as on the console by the console's language
+/// (it asks `GetUserDefaultLocaleName` alone); the host's regional format
+/// stays as it is. The name with its NUL.
+fn title_locale() -> Option<&'static [u16]> {
+    static NAME: std::sync::OnceLock<Option<Vec<u16>>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let asked = std::env::var("VICTORY_LOCALE").ok()?;
+        let asked = asked.trim();
+        if asked.is_empty() {
+            return None;
+        }
+        let name: Vec<u16> = asked.encode_utf16().chain([0]).collect();
+        if !locale_name_fits(&name) || !host::is_valid_locale_name(&name) {
+            tracing::warn!(locale = asked, "VICTORY_LOCALE is not a locale name the host knows: the host's own is told");
+            return None;
+        }
+        tracing::info!(locale = asked, "the locale the title is told");
+        Some(name)
+    })
+    .as_deref()
+}
+
+/// Whether `name` (with its NUL) fits `LOCALE_NAME_MAX_LENGTH`.
+fn locale_name_fits(name: &[u16]) -> bool {
+    const LOCALE_NAME_MAX_LENGTH: usize = 85;
+    (2..=LOCALE_NAME_MAX_LENGTH).contains(&name.len())
+}
+
+/// `GetUserDefaultLocaleName`'s reply of `name` (with its NUL) into the
+/// title's `out` of `size` characters: the characters written with the NUL,
+/// or 0 and `ERROR_INSUFFICIENT_BUFFER`.
+fn reply_locale(name: &[u16], out: *mut u16, size: i32) -> i32 {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    if out.is_null() || usize::try_from(size).unwrap_or(0) < name.len() {
+        host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    // SAFETY: the title's buffer holds `size` characters, checked above.
+    unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), out, name.len()) };
+    name.len() as i32
+}
+
+/// [`title_locale`].
+pub extern "system" fn GetUserDefaultLocaleName(out: *mut u16, size: i32) -> i32 {
+    match title_locale() {
+        Some(name) => reply_locale(name, out, size),
+        None => host::get_user_default_locale_name(out, size),
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -456,6 +508,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
+            "api-ms-win-core-localization-*",
         ],
         exports: vec![
             hle_export!(__p___argc),
@@ -480,6 +533,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(GetUserDefaultLocaleName),
         ],
     }
 }
@@ -535,6 +589,17 @@ mod host {
     pub(super) fn set_last_error(code: u32) {
         // SAFETY: see above.
         unsafe { SetLastError(code) }
+    }
+
+    pub(super) fn get_user_default_locale_name(out: *mut u16, size: i32) -> i32 {
+        // SAFETY: the title's buffer, as the title passes it.
+        unsafe { windows_sys::Win32::Globalization::GetUserDefaultLocaleName(out, size) }
+    }
+
+    /// `name` with its NUL.
+    pub(super) fn is_valid_locale_name(name: &[u16]) -> bool {
+        // SAFETY: a NUL-terminated string of ours.
+        unsafe { windows_sys::Win32::Globalization::IsValidLocaleName(name.as_ptr()) != 0 }
     }
 
     pub(super) fn load_library_ex_a(name: *const u8, file: *mut c_void, flags: u32) -> *mut c_void {
@@ -651,6 +716,14 @@ mod host {
 
     pub(super) fn set_last_error(_: u32) {}
 
+    pub(super) fn get_user_default_locale_name(_: *mut u16, _: i32) -> i32 {
+        0
+    }
+
+    pub(super) fn is_valid_locale_name(name: &[u16]) -> bool {
+        name.len() > 1
+    }
+
     pub(super) fn load_library_ex_w(_: *const u16, _: *mut c_void, _: u32) -> *mut c_void {
         std::ptr::null_mut()
     }
@@ -693,6 +766,30 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The locale reply: the name with its NUL into a buffer large enough,
+    /// nothing into one too small; names past the system's length refused.
+    #[test]
+    fn the_title_is_told_the_asked_locale() {
+        let name: Vec<u16> = "ru-RU".encode_utf16().chain([0]).collect();
+        let mut out = [0xFFFFu16; 85];
+        assert_eq!(reply_locale(&name, out.as_mut_ptr(), 85), 6);
+        assert_eq!(&out[..6], &name[..]);
+        let mut small = [0xFFFFu16; 5];
+        assert_eq!(reply_locale(&name, small.as_mut_ptr(), 5), 0);
+        assert_eq!(small, [0xFFFF; 5]);
+        assert_eq!(reply_locale(&name, std::ptr::null_mut(), 85), 0);
+        assert!(locale_name_fits(&name));
+        assert!(!locale_name_fits(&[0]));
+        assert!(!locale_name_fits(&[u16::from(b'a'); 86]));
+        #[cfg(windows)]
+        {
+            assert!(host::is_valid_locale_name(&name));
+            // (Windows takes any well-formed tag, `xx-NOPE` too.)
+            let bogus: Vec<u16> = "ru RU!".encode_utf16().chain([0]).collect();
+            assert!(!host::is_valid_locale_name(&bogus));
+        }
+    }
 
     /// The title's idle and lowest threads run below normal; the others as
     /// it sets them.
